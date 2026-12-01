@@ -1,0 +1,432 @@
+diff --git a/WindowInjection/dllmain.cpp b/WindowInjection/dllmain.cpp
+index 0f07aab..ee56384 100644
+--- a/WindowInjection/dllmain.cpp
++++ b/WindowInjection/dllmain.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "./img.h"
+ #include "./bitmap_loader.h"
++#include "./privacy_appearance.h"
+ 
+ #pragma comment(lib, "gdi32.lib")
+ 
+@@ -48,6 +49,7 @@ constexpr UINT WM_RUSTDESK_REFRESH_WINDOWS = WM_APP + 1;
+ constexpr UINT WM_RUSTDESK_SHUTDOWN_WINDOWS = WM_APP + 2;
+ constexpr UINT WM_RUSTDESK_SHOW_WINDOWS = WM_APP + 3;
+ constexpr UINT WM_RUSTDESK_HIDE_WINDOWS = WM_APP + 4;
++constexpr UINT WM_RUSTDESK_RELOAD_APPEARANCE = WM_APP + 5;
+ 
+ typedef enum tagDWMWINDOWATTRIBUTE {
+ 	DWMWA_NCRENDERING_ENABLED = 1,
+@@ -98,6 +100,8 @@ bool g_refreshing_windows = false;
+ bool g_shutting_down_windows = false;
+ bool g_show_windows_after_refresh = false;
+ bool g_privacy_windows_visible = false;
++PrivacyAppearance g_privacyAppearance;
++bool g_localExitRequestsLock = false;
+ 
+ // TODO: Read the register table to get the path.
+ // Or use hard code bitmap data.
+@@ -129,7 +133,7 @@ HWND CreateWin(HMODULE hModule, UINT zbid, const TCHAR* title, const TCHAR* clas
+ bool CreatePrivacyWindows(HMODULE hModule, UINT zbid, bool showWindows);
+ bool RefreshPrivacyWindows(HMODULE hModule, UINT zbid);
+ void SchedulePrivacyWindowRefresh();
+-bool HandlePrivacyThreadMessage(UINT message);
++bool HandlePrivacyThreadMessage(UINT message, WPARAM option = 0);
+ bool PostPrivacyThreadMessage(UINT message, bool reportError);
+ DWORD GetPrivacyWindowThreadId();
+ bool RemovePrivacyWindow(HWND hwnd);
+@@ -161,12 +165,14 @@ LRESULT CALLBACK TrashParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
+ 		break;
+ 	case WM_DISPLAYCHANGE:
+ 	case WM_SETTINGCHANGE:
++	case WM_DPICHANGED:
+ 		SchedulePrivacyWindowRefresh();
+ 		break;
+ 	case WM_RUSTDESK_REFRESH_WINDOWS:
+ 	case WM_RUSTDESK_SHOW_WINDOWS:
+ 	case WM_RUSTDESK_HIDE_WINDOWS:
+-		(void)HandlePrivacyThreadMessage(message);
++	case WM_RUSTDESK_RELOAD_APPEARANCE:
++		(void)HandlePrivacyThreadMessage(message, wParam);
+ 		break;
+ 
+ 	case WM_WINDOWPOSCHANGING:
+@@ -185,7 +191,12 @@ LRESULT CALLBACK TrashParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
+ 			if (hdc)
+ 			{
+ 				// OnPaintGdi(hwnd, hdc);
+-				OnPaintGdiPlus(hwnd, hdc);
++				const bool customAppearance = g_privacyAppearance.Paint(hwnd, hdc);
++				if (!customAppearance)
++				{
++					OnPaintGdiPlus(hwnd, hdc);
++				}
++				g_privacyAppearance.PaintEmergencyInstructions(hwnd, hdc, g_localExitRequestsLock);
+ 				EndPaint(hwnd, &ps);
+ 			}
+ 		}
+@@ -641,7 +652,7 @@ bool RefreshPrivacyWindows(HMODULE hModule, UINT zbid)
+ 	return true;
+ }
+ 
+-bool HandlePrivacyThreadMessage(UINT message)
++bool HandlePrivacyThreadMessage(UINT message, WPARAM option)
+ {
+ 	switch (message)
+ 	{
+@@ -650,8 +661,19 @@ bool HandlePrivacyThreadMessage(UINT message)
+ 		(void)RefreshPrivacyWindows(g_module, g_zbid);
+ 		return true;
+ 	case WM_RUSTDESK_SHOW_WINDOWS:
++		g_localExitRequestsLock = option == 1;
++		g_privacyAppearance.Load(g_module);
+ 		SetPrivacyWindowsVisible(true);
+ 		return true;
++	case WM_RUSTDESK_RELOAD_APPEARANCE:
++		if (g_privacy_windows_visible && g_privacyAppearance.Load(g_module))
++		{
++			for (HWND hwnd : g_hwnds)
++			{
++				InvalidateRect(hwnd, nullptr, FALSE);
++			}
++		}
++		return true;
+ 	case WM_RUSTDESK_HIDE_WINDOWS:
+ 		SetPrivacyWindowsVisible(false);
+ 		return true;
+diff --git a/WindowInjection/privacy_appearance.h b/WindowInjection/privacy_appearance.h
+new file mode 100644
+index 0000000..0d06024
+--- /dev/null
++++ b/WindowInjection/privacy_appearance.h
+@@ -0,0 +1,329 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <gdiplus.h>
++#include <memory>
++#include <new>
++#include <string>
++#include <utility>
++#include <vector>
++
++class PrivacyAppearance
++{
++	struct Raster
++	{
++		unsigned width = 0;
++		unsigned height = 0;
++		std::vector<BYTE> bgra;
++	};
++
++	static constexpr unsigned MaxImagePixels = 16000000;
++	static constexpr unsigned MaxLogoPixels = 1000000;
++	static constexpr unsigned MaxTitle = 160;
++	static constexpr unsigned HeaderSize = 16 * 4;
++	static constexpr unsigned MaxBundle = HeaderSize + MaxTitle * 2 + (MaxImagePixels + MaxLogoPixels) * 4;
++	static constexpr DWORD ExcludeFromCapture = 0x11;
++
++	std::array<unsigned, 16> fields{};
++	std::array<DWORD, 7> fileStamp{};
++	std::wstring title;
++	Raster image;
++	Raster logo;
++
++	static bool ReadRaster(const std::vector<BYTE>& buffer, size_t& offset, unsigned width,
++		unsigned height, unsigned limit, Raster& raster)
++	{
++		if (width == 0 && height == 0)
++		{
++			return true;
++		}
++		const auto pixels = static_cast<unsigned long long>(width) * height;
++		if (width == 0 || height == 0 || width > 8192 || height > 8192 || pixels > limit)
++		{
++			return false;
++		}
++		const auto bytes = static_cast<size_t>(pixels * 4);
++		if (bytes > buffer.size() - offset)
++		{
++			return false;
++		}
++		raster.width = width;
++		raster.height = height;
++		raster.bgra.assign(buffer.data() + offset, buffer.data() + offset + bytes);
++		for (size_t index = 0; index < bytes; index += 4)
++		{
++			std::swap(raster.bgra[index], raster.bgra[index + 2]);
++		}
++		offset += bytes;
++		return true;
++	}
++
++	static bool DrawRaster(Gdiplus::Graphics& graphics, Raster& raster,
++		float width, float height, float left, float top, unsigned layout)
++	{
++		if (raster.bgra.empty())
++		{
++			return false;
++		}
++		using namespace Gdiplus;
++		float destinationWidth = width;
++		float destinationHeight = height;
++		if (layout != 2)
++		{
++			const float widthScale = width / raster.width;
++			const float heightScale = height / raster.height;
++			const float scale = layout == 3 ? 1.0f : layout == 0
++				? (std::max)(widthScale, heightScale) : (std::min)(widthScale, heightScale);
++			destinationWidth = raster.width * scale;
++			destinationHeight = raster.height * scale;
++		}
++		Bitmap bitmap(raster.width, raster.height, raster.width * 4,
++			PixelFormat32bppARGB, raster.bgra.data());
++		ImageAttributes sampling;
++		sampling.SetWrapMode(WrapModeTileFlipXY);
++		return graphics.DrawImage(&bitmap, RectF(
++			left + (width - destinationWidth) / 2, top + (height - destinationHeight) / 2,
++			destinationWidth, destinationHeight), 0.0f, 0.0f,
++			static_cast<float>(raster.width), static_cast<float>(raster.height),
++			UnitPixel, &sampling) == Ok;
++	}
++
++	bool Parse(const std::vector<BYTE>& buffer)
++	{
++		memcpy(fields.data(), buffer.data(), HeaderSize);
++		if (fields[0] != 0x41504452 || fields[1] != 1 || fields[2] > 4 || fields[3] > 3
++			|| fields[4] > 80 || fields[5] > 0xffffff || fields[6] > 0xffffff
++			|| fields[7] < 12 || fields[7] > 96 || fields[8] > 2 || fields[9] > 2
++			|| fields[15] > MaxTitle)
++		{
++			return false;
++		}
++		size_t offset = HeaderSize + fields[15] * 2;
++		if (offset > buffer.size())
++		{
++			return false;
++		}
++		title.resize(fields[15]);
++		if (!title.empty())
++		{
++			memcpy(&title[0], buffer.data() + HeaderSize, fields[15] * 2);
++		}
++		return ReadRaster(buffer, offset, fields[11], fields[12], MaxImagePixels, image)
++			&& ReadRaster(buffer, offset, fields[13], fields[14], MaxLogoPixels, logo)
++			&& offset == buffer.size();
++	}
++
++	static Gdiplus::Color Color(unsigned rgb)
++	{
++		return Gdiplus::Color(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
++	}
++
++	static float DpiScale(HWND window)
++	{
++		using GetWindowDpi = UINT(WINAPI*)(HWND);
++		static auto getWindowDpi = reinterpret_cast<GetWindowDpi>(
++			GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
++		return (getWindowDpi ? (std::max)(96u, getWindowDpi(window)) : 96u) / 96.0f;
++	}
++
++public:
++	bool Load(HMODULE module)
++	{
++		const auto useOriginal = [this]()
++		{
++			const bool changed = fields[0] != 0;
++			*this = PrivacyAppearance();
++			return changed;
++		};
++		try
++		{
++			wchar_t path[32768];
++			const DWORD length = GetModuleFileNameW(module, path, ARRAYSIZE(path));
++			if (!length || length >= ARRAYSIZE(path))
++			{
++				return useOriginal();
++			}
++			std::wstring filename(path, length);
++			const auto separator = filename.find_last_of(L'\\');
++			if (separator == std::wstring::npos)
++			{
++				return useOriginal();
++			}
++			filename.resize(separator + 1);
++			filename += L"privacy-appearance";
++			const DWORD attributes = GetFileAttributesW(filename.c_str());
++			if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
++			{
++				return useOriginal();
++			}
++			filename += L"\\settings.bin";
++			const HANDLE file = CreateFileW(filename.c_str(), GENERIC_READ,
++				FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++				FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++			if (file == INVALID_HANDLE_VALUE)
++			{
++				return useOriginal();
++			}
++			std::unique_ptr<void, decltype(&CloseHandle)> handle(file, CloseHandle);
++			BY_HANDLE_FILE_INFORMATION info{};
++			LARGE_INTEGER size{};
++			if (!GetFileInformationByHandle(file, &info)
++				|| (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
++				|| !GetFileSizeEx(file, &size) || size.QuadPart < HeaderSize || size.QuadPart > MaxBundle)
++			{
++				return useOriginal();
++			}
++			const std::array<DWORD, 7> stamp{
++				info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
++				info.nFileSizeHigh, info.nFileSizeLow,
++				info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime
++			};
++			if (stamp == fileStamp)
++			{
++				return false;
++			}
++			std::vector<BYTE> buffer(static_cast<size_t>(size.QuadPart));
++			DWORD read = 0;
++			if (ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr)
++				&& read == buffer.size())
++			{
++				PrivacyAppearance candidate;
++				if (candidate.Parse(buffer))
++				{
++					candidate.fileStamp = stamp;
++					*this = std::move(candidate);
++					return true;
++				}
++			}
++			const bool changed = useOriginal();
++			fileStamp = stamp;
++			return changed;
++		}
++		catch (const std::bad_alloc&)
++		{
++			// The original bitmap remains available when the custom bundle cannot be loaded.
++			return useOriginal();
++		}
++	}
++
++	float EmergencyHeight(float height, float width, float dpi) const
++	{
++		const bool compact = fields[10] & 8;
++		// Both presentations can wrap, including at high DPI on a portrait display.
++		const float lineSpace = width < (compact ? 340 : 680) * dpi ? 24 * dpi : 0.0f;
++		return (std::min)(height, (compact ? 32 : 48) * dpi + lineSpace);
++	}
++
++	void PaintEmergencyInstructions(HWND window, HDC dc, bool requestsLock) const
++	{
++		using namespace Gdiplus;
++		RECT rect{};
++		if (!GetClientRect(window, &rect))
++		{
++			return;
++		}
++		const float dpi = DpiScale(window);
++		const float height = static_cast<float>(rect.bottom);
++		const float width = static_cast<float>(rect.right);
++		const float banner = EmergencyHeight(height, width, dpi);
++		Graphics graphics(dc);
++		SolidBrush bannerBrush(Gdiplus::Color::Black);
++		SolidBrush emergencyBrush(Gdiplus::Color::White);
++		graphics.FillRectangle(&bannerBrush, 0.0f, height - banner, width, banner);
++		Font emergencyFont(L"Segoe UI", 16 * dpi, FontStyleBold, UnitPixel);
++		StringFormat placement;
++		placement.SetAlignment(StringAlignmentCenter);
++		placement.SetLineAlignment(StringAlignmentCenter);
++		const bool compact = fields[10] & 8;
++		const wchar_t* text;
++		if (compact)
++		{
++			text = requestsLock ? L"Ctrl+P: Exit privacy and request Windows lock"
++				: L"Ctrl+P: Exit privacy mode";
++		}
++		else
++		{
++			text = requestsLock ? L"Press Ctrl+P to exit privacy mode and request Windows workstation locking"
++				: L"Press Ctrl+P to exit RustDesk privacy mode";
++		}
++		graphics.DrawString(text, -1, &emergencyFont,
++			RectF(0.0f, height - banner, width, banner), &placement, &emergencyBrush);
++	}
++
++	bool Paint(HWND window, HDC dc)
++	{
++		using namespace Gdiplus;
++		RECT rect{};
++		DWORD affinity = 0;
++		const auto mode = fields[2];
++		if (mode == 0 || !GetWindowDisplayAffinity(window, &affinity) || affinity != ExcludeFromCapture
++			|| !GetClientRect(window, &rect))
++		{
++			return false;
++		}
++		const auto width = static_cast<float>(rect.right);
++		const auto height = static_cast<float>(rect.bottom);
++		const float dpi = DpiScale(window);
++		Graphics graphics(dc);
++		graphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
++		if (graphics.Clear(Color(mode == 1 ? 0 : mode == 2 ? 0x101318 : fields[5])) != Ok
++			|| (mode == 4 && !DrawRaster(graphics, image, width, height, 0, 0, fields[3])))
++		{
++			return false;
++		}
++		const SolidBrush shade(Gdiplus::Color(static_cast<BYTE>(fields[4] * 255 / 100), 0, 0, 0));
++		graphics.FillRectangle(&shade, 0.0f, 0.0f, width, height);
++		const float padding = 16 * dpi;
++		const float banner = EmergencyHeight(height, width, dpi);
++		// Match Unicode White_Space for legacy bundles as well as newly saved titles.
++		const bool showTitle = !(fields[10] & 4)
++			&& title.find_first_not_of(L" \t\r\n\v\f\x0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004"
++				L"\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000") != std::wstring::npos;
++		float top = padding;
++		float bottom = height - banner - padding;
++		if (fields[10] & 2)
++		{
++			const float logoHeight = 72 * dpi;
++			if (!logo.bgra.empty() && bottom - top >= logoHeight
++				&& DrawRaster(graphics, logo, (std::min)(width / 3, 210 * dpi), logoHeight,
++					padding, top, 1))
++			{
++				top += logoHeight + padding;
++			}
++			const float iconHeight = 30 * dpi;
++			if (((fields[10] & 1) || mode == 2) && bottom - top >= iconHeight)
++			{
++				Pen icon(Gdiplus::Color::White, 3 * dpi);
++				const float x = width / 2 - 13 * dpi;
++				float y = (top + bottom - iconHeight) / 2;
++				if (showTitle && fields[9] == 1)
++				{
++					y = (std::max)(top, y - (fields[7] * dpi / 2 + padding));
++				}
++				graphics.DrawArc(&icon, x + 6 * dpi, y, 14 * dpi, 18 * dpi, 180.0f, 180.0f);
++				graphics.DrawRectangle(&icon, x, y + 9 * dpi, 26 * dpi, 21 * dpi);
++				if (fields[9] == 0)
++				{
++					bottom = y - padding;
++				}
++				else
++				{
++					top = y + iconHeight + padding;
++				}
++			}
++		}
++		if (showTitle && bottom > top && width > 2 * padding)
++		{
++			Font textFont(L"Segoe UI", fields[7] * dpi, FontStyleRegular, UnitPixel);
++			SolidBrush textBrush(Color(fields[6]));
++			StringFormat placement;
++			placement.SetAlignment(static_cast<StringAlignment>(fields[8]));
++			placement.SetLineAlignment(static_cast<StringAlignment>(fields[9]));
++			graphics.DrawString(title.c_str(), static_cast<INT>(title.size()), &textFont,
++				RectF(padding, top, width - 2 * padding, bottom - top), &placement, &textBrush);
++		}
++		return true;
++	}
++};

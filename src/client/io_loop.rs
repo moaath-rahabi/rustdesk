@@ -111,11 +111,18 @@ struct ParsedPeerInfo {
     platform: String,
     is_installed: bool,
     idd_impl: String,
+    supports_mode_one: bool,
     support_view_camera: bool,
     support_terminal: bool,
 }
 
 impl ParsedPeerInfo {
+    fn requires_manual_mode_one(&self, impl_key: &str) -> bool {
+        self.platform == "Windows"
+            && (impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
+                || (impl_key.is_empty() && self.supports_mode_one))
+    }
+
     fn is_support_virtual_display(&self) -> bool {
         self.is_installed
             && self.platform == "Windows"
@@ -195,6 +202,8 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
+        #[cfg(windows)]
+        log::trace!(target: "rustdesk_connection_timing", "transport-start");
         match Client::start(
             &self.handler.get_id(),
             key,
@@ -205,6 +214,8 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                #[cfg(windows)]
+                log::trace!(target: "rustdesk_connection_timing", "transport-ready");
                 self.handler
                     .connection_round_state
                     .lock()
@@ -306,7 +317,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                        if !self.handle_msg_from_peer(bytes, &mut peer, round).await {
                                             break
                                         }
                                     }
@@ -1500,6 +1511,20 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    fn clear_unconfirmed_mode_one(&mut self, round: u32) {
+        let rounds = self.handler.connection_round_state.clone();
+        let current = rounds.lock().unwrap();
+        if current.is_round_gt(round) {
+            return;
+        }
+        let lc = self.handler.lc.read().unwrap();
+        let impl_key = lc.get_option("privacy-mode-impl-key");
+        if lc.get_toggle_option("privacy-mode") && self.peer_info.requires_manual_mode_one(&impl_key) {
+            drop(lc);
+            self.update_privacy_mode(impl_key, false);
+        }
+    }
+
     async fn send_toggle_privacy_mode_msg(&self, peer: &mut Stream) {
         if self.handler.is_view_camera() {
             return;
@@ -1509,6 +1534,10 @@ impl<T: InvokeUiSession> Remote<T> {
             && lc.get_toggle_option("privacy-mode")
         {
             let impl_key = lc.get_option("privacy-mode-impl-key");
+            if self.peer_info.requires_manual_mode_one(&impl_key) {
+                // A lost connection may have missed the local emergency-exit notice.
+                return;
+            }
             if impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
                 && !self.peer_info.is_support_virtual_display()
             {
@@ -1693,11 +1722,13 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream, round: u32) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
+                        #[cfg(windows)]
+                        log::trace!(target: "rustdesk_connection_timing", "first-video-received");
                         self.first_frame = true;
                         self.handler.close_success();
                         self.handler.adapt_size();
@@ -1729,6 +1760,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
+                    #[cfg(windows)]
+                    log::trace!(target: "rustdesk_connection_timing", "authentication-challenge");
                     if !self
                         .handler
                         .handle_hash(
@@ -1754,9 +1787,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
+                        #[cfg(windows)]
+                        log::trace!(target: "rustdesk_connection_timing", "authentication-accepted");
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
+                        if self.handler.is_default() && !self.is_connected {
+                            self.clear_unconfirmed_mode_one(round);
+                        }
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
@@ -2359,7 +2397,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         return false;
                     }
                     Some(misc::Union::BackNotification(notification)) => {
-                        if !self.handle_back_notification(notification).await {
+                        if !self.handle_back_notification(notification, round).await {
                             return false;
                         }
                     }
@@ -2619,10 +2657,19 @@ impl<T: InvokeUiSession> Remote<T> {
                 .map(|v| v.as_bool())
                 .flatten()
                 .unwrap_or(false);
+            self.peer_info.supports_mode_one = platform_additions
+                .get("supported_privacy_mode_impl")
+                .and_then(|value| value.as_array())
+                .map_or(false, |modes| {
+                    modes.iter().any(|mode| {
+                        mode.get(0).and_then(|key| key.as_str())
+                            == Some(crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE)
+                    })
+                });
         }
     }
 
-    async fn handle_back_notification(&mut self, notification: BackNotification) -> bool {
+    async fn handle_back_notification(&mut self, notification: BackNotification, round: u32) -> bool {
         match notification.union {
             Some(back_notification::Union::BlockInputState(state)) => {
                 self.handle_back_msg_block_input(
@@ -2632,13 +2679,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 .await;
             }
             Some(back_notification::Union::PrivacyModeState(state)) => {
-                if !self
-                    .handle_back_msg_privacy_mode(
+                let rounds = self.handler.connection_round_state.clone();
+                let current = rounds.lock().unwrap();
+                if !current.is_round_gt(round)
+                    && !self.handle_back_msg_privacy_mode(
                         state.enum_value_or(back_notification::PrivacyModeState::PrvStateUnknown),
                         notification.details,
                         notification.impl_key,
                     )
-                    .await
                 {
                     return false;
                 }
@@ -2714,7 +2762,7 @@ impl<T: InvokeUiSession> Remote<T> {
         self.handler.update_privacy_mode();
     }
 
-    async fn handle_back_msg_privacy_mode(
+    fn handle_back_msg_privacy_mode(
         &mut self,
         state: back_notification::PrivacyModeState,
         details: String,
@@ -2765,9 +2813,21 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.update_privacy_mode(impl_key, false);
             }
             back_notification::PrivacyModeState::PrvOffByPeer => {
-                self.handler
-                    .msgbox("custom-error", "Privacy mode", "Peer exit", "");
+                self.handler.msgbox(
+                    "custom-error",
+                    "Privacy mode",
+                    if details.is_empty() { "Peer exit" } else { &details },
+                    "",
+                );
                 self.update_privacy_mode(impl_key, false);
+            }
+            back_notification::PrivacyModeState::PrvLocalExitRequested => {
+                self.handler.msgbox(
+                    "custom-nocancel",
+                    "Privacy mode",
+                    "The local user requested privacy mode exit",
+                    "",
+                );
             }
             back_notification::PrivacyModeState::PrvOffFailed => {
                 self.handler.msgbox(
@@ -3163,6 +3223,27 @@ impl Drop for VideoThread {
 mod tests {
     use super::*;
     use crate::flutter::FlutterHandler;
+
+    #[test]
+    fn remembered_windows_mode_one_requires_an_explicit_activation() {
+        let peer_info = ParsedPeerInfo {
+            platform: "Windows".into(),
+            supports_mode_one: true,
+            ..Default::default()
+        };
+        assert!(peer_info.requires_manual_mode_one(""));
+        assert!(peer_info.requires_manual_mode_one(
+            crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
+        ));
+        assert!(!peer_info.requires_manual_mode_one(
+            crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+        ));
+        let other_host = ParsedPeerInfo {
+            platform: "macOS".into(),
+            ..Default::default()
+        };
+        assert!(!other_host.requires_manual_mode_one(""));
+    }
 
     /// A round's `Remote` over a loopback pair, before any login: what it sends to `peer`
     /// arrives at `far`.

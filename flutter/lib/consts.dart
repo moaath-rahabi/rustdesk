@@ -126,6 +126,12 @@ const String kOptionEnableTunnel = "enable-tunnel";
 const String kOptionEnableRemoteRestart = "enable-remote-restart";
 const String kOptionEnableBlockInput = "enable-block-input";
 const String kOptionEnablePrivacyMode = "enable-privacy-mode";
+const String kOptionEnhancedPrivacyProtection = "enhanced-privacy-protection";
+const String kOptionLockOnLocalPrivacyExit = "lock-on-local-privacy-exit";
+const String kOptionLockOnRemoteSessionEnd = "lock-on-remote-session-end";
+const String kOptionLockOnRemoteConnectionLoss = "lock-on-remote-connection-loss";
+const String kOptionNotifyOnLocalPrivacyExit = "notify-on-local-privacy-exit";
+const String kOptionEnablePrivacyEventLogging = "enable-privacy-event-logging";
 const String kOptionEnablePermChangeInAcceptWindow =
     "enable-perm-change-in-accept-window";
 const String kOptionHideElevateButtonInAcceptWindow =

@@ -193,9 +193,9 @@ fn initialize_shell_com() -> ResultType<Option<ShellComGuard>> {
     Ok(Some(ShellComGuard))
 }
 
-pub(super) struct ProcessHandle(HANDLE);
+pub(crate) struct ProcessHandle(HANDLE);
 impl ProcessHandle {
-    pub(super) fn wait(self) -> ResultType<u32> {
+    pub(crate) fn wait(self) -> ResultType<u32> {
         let wait_result = unsafe { Threading::WaitForSingleObject(self.0, Threading::INFINITE) };
         if wait_result == Foundation::WAIT_FAILED {
             return Err(io::Error::last_os_error().into());
@@ -223,7 +223,7 @@ fn elevated_working_directory(executable: &Path) -> ResultType<&Path> {
         .ok_or_else(|| anyhow!("Elevated executable has no parent directory"))
 }
 
-pub(super) fn launch_elevated(
+pub(crate) fn launch_elevated(
     executable: &Path,
     parameters: &str,
     show: bool,

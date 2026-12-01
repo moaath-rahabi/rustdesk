@@ -27,8 +27,6 @@ use winapi::{
     },
 };
 
-pub(super) const PRIVACY_MODE_IMPL: &str = "privacy_mode_impl_mag";
-
 pub const ORIGIN_PROCESS_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
 pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
 pub const INJECTED_PROCESS_EXE: &'static str = WIN_TOPMOST_INJECTED_PROCESS_EXE;
@@ -39,6 +37,23 @@ const PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS: u128 = 500;
 const PRIVACY_WINDOW_POLL_INTERVAL_MILLIS: u64 = 100;
 const WM_RUSTDESK_SHOW_WINDOWS: u32 = WM_APP + 3;
 const WM_RUSTDESK_HIDE_WINDOWS: u32 = WM_APP + 4;
+const WM_RUSTDESK_RELOAD_APPEARANCE: u32 = WM_APP + 5;
+
+pub(super) fn reload_appearance() {
+    match find_privacy_hwnds() {
+        Ok(windows) => {
+            if let Some(window) = windows.first() {
+                if unsafe { PostMessageW(*window, WM_RUSTDESK_RELOAD_APPEARANCE, 0, 0) } == FALSE {
+                    log::debug!(
+                        "Could not refresh the local privacy appearance: {}",
+                        Error::last_os_error()
+                    );
+                }
+            }
+        }
+        Err(error) => log::debug!("Could not find the privacy overlay for refresh: {error}"),
+    }
+}
 
 struct WindowHandlers {
     hthread: u64,
@@ -129,6 +144,14 @@ impl PrivacyMode for PrivacyModeImpl {
         state: Option<PrivacyModeState>,
     ) -> ResultType<()> {
         self.check_off_conn_id(conn_id)?;
+        if conn_id != INVALID_PRIVACY_MODE_CONN_ID
+            && self.conn_id != INVALID_PRIVACY_MODE_CONN_ID
+            && self.impl_key == super::win_exclude_from_capture::PRIVACY_MODE_IMPL
+            && super::win_local_exit::is_enabled()
+            && super::win_local_exit::is_pending()
+        {
+            bail!("Local privacy exit is waiting for Windows workstation locking");
+        }
         super::win_input::unhook()?;
         let hwnds = find_privacy_hwnds()?;
         let hide_result = set_privacy_windows_visible(&hwnds, false);
@@ -147,7 +170,7 @@ impl PrivacyMode for PrivacyModeImpl {
                     allow_err!(super::set_privacy_mode_state(
                         conn_id,
                         state,
-                        PRIVACY_MODE_IMPL.to_string(),
+                        self.impl_key.clone(),
                         1_000
                     ));
                 }
@@ -533,9 +556,10 @@ fn set_privacy_windows_visible(hwnds: &[HWND], show: bool) -> ResultType<usize> 
     };
     let mut posted = 0;
     let mut first_error = None;
+    let requests_lock = usize::from(show && super::win_local_exit::is_enabled());
     for &hwnd in hwnds {
         unsafe {
-            if FALSE == PostMessageA(hwnd, message, 0, 0) {
+            if FALSE == PostMessageA(hwnd, message, requests_lock, 0) {
                 if first_error.is_none() {
                     first_error = Some(Error::last_os_error());
                 }

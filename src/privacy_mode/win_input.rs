@@ -2,6 +2,7 @@ use hbb_common::{allow_err, bail, lazy_static, log, ResultType};
 use std::{
     io::Error,
     sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{channel, Sender},
         Mutex,
     },
@@ -20,6 +21,9 @@ const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 2;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4;
 
 const WM_USER_EXIT_HOOK: u32 = WM_USER + 1;
+const WM_USER_REQUEST_PRIVACY_EXIT: u32 = WM_USER + 2;
+static HOOK_GENERATION: AtomicU64 = AtomicU64::new(0);
+static LOCAL_EXIT_POSTED: AtomicBool = AtomicBool::new(false);
 
 lazy_static::lazy_static! {
     static ref CUR_HOOK_THREAD_ID: Mutex<DWORD> = Mutex::new(0);
@@ -91,6 +95,8 @@ fn do_hook(tx: Sender<String>) -> ResultType<(HHOOK, HHOOK)> {
             return Ok(invalid_ret);
         }
 
+        HOOK_GENERATION.fetch_add(1, Ordering::Relaxed);
+        LOCAL_EXIT_POSTED.store(false, Ordering::Relaxed);
         *cur_hook_thread_id = GetCurrentThreadId();
         tx.send("".to_owned())?;
         return Ok((hook_keyboard, hook_mouse));
@@ -132,6 +138,13 @@ pub fn hook() -> ResultType<()> {
             while FALSE != GetMessageA(&mut msg, NULL as _, 0, 0) {
                 if msg.message == WM_USER_EXIT_HOOK {
                     break;
+                }
+                if msg.message == WM_USER_REQUEST_PRIVACY_EXIT {
+                    if LOCAL_EXIT_POSTED.load(Ordering::Acquire) {
+                        super::win_local_exit::start(HOOK_GENERATION.load(Ordering::Relaxed));
+                        LOCAL_EXIT_POSTED.store(false, Ordering::Release);
+                    }
+                    continue;
                 }
 
                 TranslateMessage(&msg);
@@ -187,6 +200,15 @@ pub fn unhook() -> ResultType<()> {
     Ok(())
 }
 
+pub(super) fn is_current_generation(generation: u64) -> bool {
+    let thread_id = CUR_HOOK_THREAD_ID.lock().unwrap();
+    *thread_id != 0 && HOOK_GENERATION.load(Ordering::Relaxed) == generation
+}
+
+pub(super) fn is_local_exit_queued() -> bool {
+    LOCAL_EXIT_POSTED.load(Ordering::Acquire)
+}
+
 #[no_mangle]
 pub extern "system" fn privacy_mode_hook_keyboard(
     code: c_int,
@@ -222,6 +244,19 @@ pub extern "system" fn privacy_mode_hook_keyboard(
                     let cltr_down = (GetKeyState(VK_CONTROL) as u16) & (0x8000 as u16) > 0;
                     let key = LOBYTE((*ks).vkCode as _);
                     if cltr_down && (key == 'p' as u8 || key == 'P' as u8) {
+                        if super::win_local_exit::handles_local_exit() {
+                            LOCAL_EXIT_POSTED.store(true, Ordering::Release);
+                            if PostThreadMessageA(
+                                GetCurrentThreadId(),
+                                WM_USER_REQUEST_PRIVACY_EXIT,
+                                0,
+                                0,
+                            ) != FALSE
+                            {
+                                return 1;
+                            }
+                            LOCAL_EXIT_POSTED.store(false, Ordering::Release);
+                        }
                         // Ctrl + P is pressed, turn off privacy mode
                         if let Some(Err(e)) = super::turn_off_privacy(
                             super::INVALID_PRIVACY_MODE_CONN_ID,

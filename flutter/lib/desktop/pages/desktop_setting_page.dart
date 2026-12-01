@@ -13,6 +13,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/privacy_screen_appearance.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -1038,6 +1039,16 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               block: locked,
               child: Column(children: [
                 permissions(context),
+                if (isWindows &&
+                    bind.mainSupportedPrivacyModeImpls()
+                        .contains(kPrivacyModeImplExcludeFromCapture))
+                  _Card(title: 'Privacy screen appearance', children: [
+                    PrivacyScreenAppearance(enabled: !locked),
+                  ]),
+                if (isWindows &&
+                    bind.mainSupportedPrivacyModeImpls()
+                        .contains(kPrivacyModeImplExcludeFromCapture))
+                  enhancedPrivacyProtection(context),
                 password(context),
                 _Card(title: '2FA', children: [tfa()]),
                 if (!isChangeIdDisabled())
@@ -1449,6 +1460,75 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             if (usePassword) radios[2],
           ]);
         })));
+  }
+
+  Widget enhancedPrivacyProtection(BuildContext context) {
+    bool readOption(String key, {bool defaultValue = false}) {
+      final value = bind.mainGetOptionSync(key: key);
+      return value.isEmpty ? defaultValue : value == 'Y';
+    }
+
+    Future<void> writeOption(String key, bool value) =>
+        bind.mainSetOption(key: key, value: value ? 'Y' : 'N');
+
+    final enabled = readOption(kOptionEnhancedPrivacyProtection);
+    return _Card(title: 'Enhanced privacy protection', children: [
+      _OptionCheckBox(
+        context,
+        'Enable enhanced privacy protection',
+        kOptionEnhancedPrivacyProtection,
+        enabled: !locked,
+        optGetter: () => readOption(kOptionEnhancedPrivacyProtection),
+        optSetter: writeOption,
+        update: (_) => setState(() {}),
+      ),
+      _OptionCheckBox(
+        context,
+        'Lock Windows on local privacy exit',
+        kOptionLockOnLocalPrivacyExit,
+        enabled: enabled && !locked,
+        optGetter: () => readOption(kOptionLockOnLocalPrivacyExit),
+        optSetter: writeOption,
+      ),
+      _OptionCheckBox(
+        context,
+        'Lock Windows when remote control ends',
+        kOptionLockOnRemoteSessionEnd,
+        enabled: enabled && !locked,
+        optGetter: () => readOption(kOptionLockOnRemoteSessionEnd),
+        optSetter: writeOption,
+      ),
+      _OptionCheckBox(
+        context,
+        'Lock Windows on unexpected connection loss',
+        kOptionLockOnRemoteConnectionLoss,
+        enabled: enabled && !locked,
+        optGetter: () => readOption(kOptionLockOnRemoteConnectionLoss),
+        optSetter: writeOption,
+      ),
+      _OptionCheckBox(
+        context,
+        'Notify on local privacy exit',
+        kOptionNotifyOnLocalPrivacyExit,
+        enabled: enabled && !locked,
+        optGetter: () =>
+            readOption(kOptionNotifyOnLocalPrivacyExit, defaultValue: true),
+        optSetter: writeOption,
+      ),
+      _OptionCheckBox(
+        context,
+        'Enable privacy event logging',
+        kOptionEnablePrivacyEventLogging,
+        enabled: enabled && !locked,
+        optGetter: () => readOption(kOptionEnablePrivacyEventLogging),
+        optSetter: writeOption,
+      ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: _kContentHMargin),
+        child: Text(translate(
+            'Ctrl+P exits privacy mode. If enabled, RustDesk requests a Windows workstation lock.')),
+      ),
+    ]);
   }
 
   Widget more(BuildContext context) {

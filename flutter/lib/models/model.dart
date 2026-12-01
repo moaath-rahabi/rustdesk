@@ -113,6 +113,7 @@ class FfiModel with ChangeNotifier {
   Rect? _rect;
 
   var _inputBlocked = false;
+  int _privacyModeRevision = 0;
   final _permissions = <String, bool>{};
   bool? _secure;
   bool? _direct;
@@ -1801,6 +1802,7 @@ class FfiModel with ChangeNotifier {
 
   updatePrivacyMode(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
+    final revision = ++_privacyModeRevision;
     notifyListeners();
     try {
       final isOn = bind.sessionGetToggleOptionSync(
@@ -1808,6 +1810,11 @@ class FfiModel with ChangeNotifier {
       if (isOn) {
         var privacyModeImpl = await bind.sessionGetOption(
             sessionId: sessionId, arg: 'privacy-mode-impl-key');
+        if (revision != _privacyModeRevision ||
+            !bind.sessionGetToggleOptionSync(
+                sessionId: sessionId, arg: 'privacy-mode')) {
+          return;
+        }
         // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
         final initDefaultPrivacyMode = 'privacy_mode_impl_mag';
         PrivacyModeState.find(peerId).value =

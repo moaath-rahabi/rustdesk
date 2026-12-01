@@ -22,6 +22,8 @@ use crate::{
     },
     display_service, ipc, privacy_mode, video_service, VERSION,
 };
+#[cfg(windows)]
+use privacy_mode::win_local_exit::{self, RemoteSessionEnd};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
 use cidr_utils::cidr::IpCidr;
@@ -942,27 +944,7 @@ impl Connection {
                             }
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
-                            let msg_out = match state {
-                                privacy_mode::PrivacyModeState::OffSucceeded => {
-                                    crate::common::make_privacy_mode_msg(
-                                        back_notification::PrivacyModeState::PrvOffSucceeded,
-                                        impl_key,
-                                    )
-                                }
-                                privacy_mode::PrivacyModeState::OffByPeer => {
-                                    crate::common::make_privacy_mode_msg(
-                                        back_notification::PrivacyModeState::PrvOffByPeer,
-                                        impl_key,
-                                    )
-                                }
-                                privacy_mode::PrivacyModeState::OffUnknown => {
-                                     crate::common::make_privacy_mode_msg(
-                                        back_notification::PrivacyModeState::PrvOffUnknown,
-                                        impl_key,
-                                    )
-                                }
-                            };
-                            conn.send(msg_out).await;
+                            conn.send(privacy_state_message(state, impl_key)).await;
                         }
                         #[cfg(windows)]
                         ipc::Data::DataPortableService(ipc::DataPortableService::RequestStart) => {
@@ -1026,7 +1008,7 @@ impl Connection {
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
-                                conn.on_close(&err.to_string(), true).await;
+                                conn.on_transport_lost(&err.to_string(), true).await;
                                 break;
                             },
                             Ok(bytes) => {
@@ -1047,7 +1029,7 @@ impl Connection {
                             }
                         }
                     } else {
-                        conn.on_close("Reset by the peer", true).await;
+                        conn.on_transport_lost("Reset by the peer", true).await;
                         break;
                     }
                 },
@@ -1083,7 +1065,7 @@ impl Connection {
                         }
                     }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_transport_lost(&err.to_string(), false).await;
                         break;
                     }
                 },
@@ -1133,7 +1115,7 @@ impl Connection {
                             #[cfg(not(target_os = "ios"))]
                             if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
                                 if let Err(err) = conn.stream.send(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
+                                    conn.on_transport_lost(&err.to_string(), false).await;
                                     break;
                                 }
                                 continue;
@@ -1144,7 +1126,7 @@ impl Connection {
 
                     let msg: &Message = &msg;
                     if let Err(err) = conn.stream.send(msg).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_transport_lost(&err.to_string(), false).await;
                         break;
                     }
                 },
@@ -1164,6 +1146,13 @@ impl Connection {
                                 conn.send_printer_request(data).await;
                             } else {
                                 conn.send_remote_printing_disallowed().await;
+                            }
+                        }
+                        #[cfg(windows)]
+                        ipc::Data::PrivacyModeState((owner, state, impl_key)) if owner == id => {
+                            let still_active = privacy_mode::get_privacy_mode_conn_id() == Some(id);
+                            if let Some(message) = local_privacy_update(state, impl_key, still_active) {
+                                conn.send(message).await;
                             }
                         }
                         _ => {}
@@ -1186,7 +1175,7 @@ impl Connection {
                 }
                 _ = test_delay_timer.tick() => {
                     if last_recv_time.elapsed() >= SEC30 {
-                        conn.on_close("Timeout", true).await;
+                        conn.on_transport_lost("Timeout", true).await;
                         break;
                     }
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
@@ -1226,9 +1215,24 @@ impl Connection {
             conn.try_empty_file_clipboard();
         }
 
+        // Keep the overlay until the bounded lock attempt finishes on Windows.
+        #[cfg(windows)]
+        if conn.is_authed_remote_conn() {
+            conn.on_close("End", true).await;
+        }
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
             if video_privacy_conn_id == id {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
+                #[cfg(windows)]
+                if privacy_mode::get_privacy_mode_conn_id() != Some(id) {
+                    win_local_exit::audit_event(
+                        id,
+                        "privacy_mode_disabled",
+                        "system",
+                        "released",
+                        None,
+                    );
+                }
             }
         }
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
@@ -1932,6 +1936,16 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
         ));
+        #[cfg(windows)]
+        if auth_conn_type == AuthConnType::Remote {
+            win_local_exit::audit_event(
+                self.inner.id(),
+                "remote_session_started",
+                "remote",
+                "authorized",
+                None,
+            );
+        }
         self.session_last_recv_time = SESSIONS
             .lock()
             .unwrap()
@@ -5208,6 +5222,14 @@ impl Connection {
                         );
                         if err_msg.is_empty() {
                             privacy_mode::close_other_remote_connections_for_privacy(self.inner.id);
+                            #[cfg(windows)]
+                            win_local_exit::audit_event(
+                                self.inner.id(),
+                                "privacy_mode_enabled",
+                                "remote",
+                                "active",
+                                None,
+                            );
                             crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnSucceeded,
                                 impl_key,
@@ -5264,7 +5286,20 @@ impl Connection {
                 impl_key,
             )
         } else {
-            Self::turn_off_privacy_to_msg(self.inner.id, impl_key)
+            #[cfg(windows)]
+            let was_owner = privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id);
+            let result = privacy_mode::turn_off_privacy(self.inner.id, None);
+            #[cfg(windows)]
+            if was_owner && matches!(result, Some(Ok(_))) {
+                win_local_exit::audit_event(
+                    self.inner.id(),
+                    "privacy_mode_disabled",
+                    "remote",
+                    "released",
+                    None,
+                );
+            }
+            Self::turn_off_privacy_result_to_msg(result, impl_key)
         };
         self.send(msg_out).await;
     }
@@ -5302,6 +5337,14 @@ impl Connection {
     }
 
     async fn on_close(&mut self, reason: &str, lock: bool) {
+        self.close_connection(reason, lock, false).await;
+    }
+
+    async fn on_transport_lost(&mut self, reason: &str, lock: bool) {
+        self.close_connection(reason, lock, true).await;
+    }
+
+    async fn close_connection(&mut self, reason: &str, lock: bool, _transport_lost: bool) {
         if self.closed {
             return;
         }
@@ -5317,7 +5360,21 @@ impl Connection {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
+        #[cfg(windows)]
+        let enhanced_lock_handled = if self.is_authed_remote_conn() {
+            let end = if _transport_lost {
+                RemoteSessionEnd::ConnectionLost
+            } else {
+                RemoteSessionEnd::Disconnected
+            };
+            win_local_exit::on_remote_session_end(self.inner.id(), end).await
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let enhanced_lock_handled = false;
         if lock
+            && !enhanced_lock_handled
             && self.lock_after_session_end
             && self.keyboard
             && !raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key())
@@ -6885,6 +6942,8 @@ pub fn get_control_permission_state(
 pub struct AuthedConn {
     pub conn_id: i32,
     pub conn_type: AuthConnType,
+    #[cfg(windows)]
+    pub(crate) closing: bool,
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub printer: bool,
@@ -6943,6 +7002,8 @@ mod raii {
             AUTHED_CONNS.lock().unwrap().push(AuthedConn {
                 conn_id,
                 conn_type,
+                #[cfg(windows)]
+                closing: false,
                 session_key,
                 sender,
                 printer,
@@ -7224,6 +7285,38 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
         .collect()
 }
 
+fn privacy_state_message(state: privacy_mode::PrivacyModeState, impl_key: String) -> Message {
+    use back_notification::PrivacyModeState as WireState;
+    use privacy_mode::PrivacyModeState;
+
+    let (state, details) = match state {
+        PrivacyModeState::OffSucceeded => (WireState::PrvOffSucceeded, String::new()),
+        PrivacyModeState::OffByPeer => (WireState::PrvOffByPeer, String::new()),
+        PrivacyModeState::OffUnknown => (WireState::PrvOffUnknown, String::new()),
+        PrivacyModeState::LocalExitRequested => (WireState::PrvLocalExitRequested, String::new()),
+        PrivacyModeState::LocalExitFinished(details) => (WireState::PrvOffByPeer, details),
+        PrivacyModeState::LocalExitReleaseFailed => (WireState::PrvOffFailed, String::new()),
+    };
+    crate::common::make_privacy_mode_msg_with_details(state, details, impl_key)
+}
+
+#[cfg(windows)]
+fn local_privacy_update(
+    state: privacy_mode::PrivacyModeState,
+    impl_key: String,
+    still_active: bool,
+) -> Option<Message> {
+    use privacy_mode::PrivacyModeState;
+    // The connection may have handled a new activation before reading the queued completion.
+    match state {
+        PrivacyModeState::OffByPeer | PrivacyModeState::LocalExitFinished(_) if !still_active => {}
+        PrivacyModeState::LocalExitReleaseFailed if still_active => {}
+        PrivacyModeState::LocalExitRequested => {}
+        _ => return None,
+    }
+    Some(privacy_state_message(state, impl_key))
+}
+
 #[cfg(test)]
 mod test {
     #[allow(unused)]
@@ -7232,6 +7325,52 @@ mod test {
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.
     static UNAUTHORIZED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    #[test]
+    fn local_exit_reports_the_overlay_state_independently_of_windows_lock() {
+        use back_notification::PrivacyModeState as WireState;
+        use privacy_mode::PrivacyModeState;
+        let key = privacy_mode::PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE;
+        for (state, active, expected, details) in [
+            (
+                PrivacyModeState::LocalExitRequested,
+                true,
+                WireState::PrvLocalExitRequested,
+                "",
+            ),
+            (PrivacyModeState::OffByPeer, false, WireState::PrvOffByPeer, ""),
+            (
+                PrivacyModeState::LocalExitFinished("Lock confirmed".into()),
+                false,
+                WireState::PrvOffByPeer,
+                "Lock confirmed",
+            ),
+            (
+                PrivacyModeState::LocalExitFinished("Lock failed".into()),
+                false,
+                WireState::PrvOffByPeer,
+                "Lock failed",
+            ),
+            (
+                PrivacyModeState::LocalExitReleaseFailed,
+                true,
+                WireState::PrvOffFailed,
+                "",
+            ),
+        ] {
+            let msg = local_privacy_update(state, key.into(), active).unwrap();
+            let notice = msg.misc().back_notification();
+            assert_eq!(notice.privacy_mode_state(), expected);
+            assert_eq!(notice.details, details);
+            assert_eq!(notice.impl_key, key);
+        }
+        assert!(local_privacy_update(PrivacyModeState::OffByPeer, key.into(), true).is_none());
+        assert!(
+            local_privacy_update(PrivacyModeState::LocalExitReleaseFailed, key.into(), false)
+                .is_none()
+        );
+    }
 
     fn unauthorized_count() -> usize {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
@@ -7878,6 +8017,8 @@ mod test {
         let conn = |conn_id, conn_type, session_key| AuthedConn {
             conn_id,
             conn_type,
+            #[cfg(windows)]
+            closing: false,
             session_key,
             sender: mpsc::unbounded_channel().0,
             printer: false,

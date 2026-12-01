@@ -17,7 +17,11 @@ use std::{
 #[cfg(windows)]
 pub mod win_exclude_from_capture;
 #[cfg(windows)]
+pub(crate) mod win_appearance;
+#[cfg(windows)]
 mod win_input;
+#[cfg(windows)]
+pub(crate) mod win_local_exit;
 #[cfg(windows)]
 pub mod win_mag;
 #[cfg(windows)]
@@ -48,6 +52,9 @@ pub enum PrivacyModeState {
     OffSucceeded,
     OffByPeer,
     OffUnknown,
+    LocalExitRequested,
+    LocalExitFinished(String),
+    LocalExitReleaseFailed,
 }
 
 pub trait PrivacyMode: Sync + Send {

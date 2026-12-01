@@ -771,6 +771,7 @@ message BackNotification {
     // Privacy mode off by self, but failed
     PrvOffFailed = 10;
     PrvOffUnknown = 11;
+    PrvLocalExitRequested = 12;
   }
 
   oneof union {
